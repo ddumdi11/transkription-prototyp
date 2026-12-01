@@ -422,6 +422,23 @@ Entscheidungen lassen sich getrennt und versionsgebunden kuratieren:
   --candidate-hash KANDIDATEN_HASH --curate-delete
 ```
 
+Stellt eine spätere Hörprüfung fest, dass ein Ersatztext zu weit über eine
+Segmentgrenze greift, bleibt die erste Kuratierung als Audit-Ereignis erhalten.
+Eine ausdrücklich begründete Revision ersetzt nur den gegenwärtig wirksamen
+Text:
+
+```bash
+.venv/bin/python quality_reviews.py \
+  --drive-id DRIVE_ID --segment-id SEGMENT_ID \
+  --candidate-hash KANDIDATEN_HASH \
+  --revise-replacement "Neu zugeschnittener Ersatz" \
+  --revision-note "Überlappung mit dem Folgesegment entfernt"
+```
+
+`--revise-delete` steht entsprechend nur für bestätigte Halluzinationen zur
+Verfügung. Identische Wiederholungen sind idempotent; abweichende Revisionen
+werden mit Transkripthash, Begründung und vorherigem Stand protokolliert.
+
 Der Reparaturplan verwendet Schema 3 und bindet seinen vollständigen Inhalt
 über `plan_sha256`. Vor einer späteren Vorschauerzeugung lässt sich ein
 eingefrorener Plan vollständig schreibfrei gegen den aktuellen Zustand prüfen:
