@@ -14,6 +14,7 @@ from quality_reviews import (
     manual_candidate_from_payload,
     parse_args,
     register_manual_quality_candidate,
+    revise_quality_review_curation,
     sync_quality_candidates,
 )
 
@@ -706,6 +707,82 @@ class QualityReviewsTest(unittest.TestCase):
             row["curated_text"], "Präziser Ersatz nur für dieses Segment."
         )
 
+    def test_curation_revision_preserves_audit_event(self):
+        item = candidate()
+        fingerprint = candidate_hash(item, TRANSCRIPT_SHA256)
+        sync_quality_candidates(
+            self.db, "drive-id", [item],
+            transcript_sha256=TRANSCRIPT_SHA256,
+            segment_transcript_sha256=TRANSCRIPT_SHA256, now=1000,
+        )
+        decide_quality_review(
+            self.db, "drive-id", "segment-000001", fingerprint, "CONFIRMED",
+            transcript_sha256=TRANSCRIPT_SHA256,
+            issue_types=["OMISSION"], now=1100,
+        )
+        curate_quality_review(
+            self.db, "drive-id", "segment-000001", fingerprint, "REPLACE",
+            transcript_sha256=TRANSCRIPT_SHA256,
+            confirmed_text="Zu weit greifender Ersatz.", now=1200,
+        )
+
+        changed = revise_quality_review_curation(
+            self.db, "drive-id", "segment-000001", fingerprint, "REPLACE",
+            transcript_sha256=TRANSCRIPT_SHA256,
+            confirmed_text="Neu zugeschnittener Ersatz.",
+            note="Überlappung mit dem Folgesegment entfernt.", now=1300,
+        )
+        repeated = revise_quality_review_curation(
+            self.db, "drive-id", "segment-000001", fingerprint, "REPLACE",
+            transcript_sha256=TRANSCRIPT_SHA256,
+            confirmed_text="Neu zugeschnittener Ersatz.",
+            note="Identische Wiederholung.", now=1400,
+        )
+
+        self.assertTrue(changed)
+        self.assertFalse(repeated)
+        row = current_quality_reviews(self.db)[0]
+        self.assertEqual(row["curated_text"], "Neu zugeschnittener Ersatz.")
+        self.assertEqual(row["curated_at"], 1300)
+        revision = self.db.execute(
+            "SELECT * FROM quality_review_curation_revisions"
+        ).fetchone()
+        self.assertEqual(revision["revision"], 1)
+        self.assertEqual(revision["previous_action"], "REPLACE")
+        self.assertEqual(revision["previous_text"], "Zu weit greifender Ersatz.")
+        self.assertEqual(revision["action"], "REPLACE")
+        self.assertEqual(revision["curated_text"], "Neu zugeschnittener Ersatz.")
+        self.assertEqual(
+            revision["note"], "Überlappung mit dem Folgesegment entfernt."
+        )
+
+    def test_curation_revision_requires_existing_curation_and_reason(self):
+        item = candidate()
+        fingerprint = candidate_hash(item, TRANSCRIPT_SHA256)
+        sync_quality_candidates(
+            self.db, "drive-id", [item],
+            transcript_sha256=TRANSCRIPT_SHA256,
+            segment_transcript_sha256=TRANSCRIPT_SHA256, now=1000,
+        )
+        decide_quality_review(
+            self.db, "drive-id", "segment-000001", fingerprint, "CONFIRMED",
+            transcript_sha256=TRANSCRIPT_SHA256,
+            issue_types=["OMISSION"], now=1100,
+        )
+
+        with self.assertRaisesRegex(ValueError, "noch keine Kuratierung"):
+            revise_quality_review_curation(
+                self.db, "drive-id", "segment-000001", fingerprint, "REPLACE",
+                transcript_sha256=TRANSCRIPT_SHA256,
+                confirmed_text="Ersatz.", note="Erster Versuch.", now=1200,
+            )
+        with self.assertRaisesRegex(ValueError, "Begründung"):
+            revise_quality_review_curation(
+                self.db, "drive-id", "segment-000001", fingerprint, "REPLACE",
+                transcript_sha256=TRANSCRIPT_SHA256,
+                confirmed_text="Ersatz.", note="", now=1200,
+            )
+
     def test_schema_migration_preserves_legacy_replacement(self):
         item = candidate()
         fingerprint = candidate_hash(item, TRANSCRIPT_SHA256)
@@ -1054,6 +1131,16 @@ class QualityReviewsTest(unittest.TestCase):
             "--status", "PENDING",
         ])
         with self.assertRaisesRegex(ValueError, "Anzeigefiltern"):
+            _validate_operation(args)
+
+    def test_curation_revision_requires_revision_note(self):
+        args = parse_args([
+            "--drive-id", "drive-id",
+            "--segment-id", "segment-000001",
+            "--candidate-hash", "candidate-hash",
+            "--revise-replacement", "Neuer Ersatz.",
+        ])
+        with self.assertRaisesRegex(ValueError, "--revision-note"):
             _validate_operation(args)
 
 

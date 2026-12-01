@@ -33,7 +33,7 @@ MANUAL_REVIEW_FLAG = "manual_selection"
 
 
 def ensure_quality_state(db: sqlite3.Connection) -> None:
-    """Create version-1 persistent QA state without changing transcript data."""
+    """Create persistent QA state without changing transcript data."""
     # This helper has always committed its work.  End a caller transaction first
     # so BEGIN IMMEDIATE can serialize schema inspection and migration.
     if db.in_transaction:
@@ -108,6 +108,23 @@ def ensure_quality_state(db: sqlite3.Connection) -> None:
         db.execute(
             """CREATE INDEX IF NOT EXISTS quality_reviews_status_idx
                ON quality_reviews(status, is_current, first_detected_at)"""
+        )
+        db.execute(
+            """CREATE TABLE IF NOT EXISTS quality_review_curation_revisions (
+            drive_id TEXT NOT NULL,
+            segment_id TEXT NOT NULL,
+            candidate_hash TEXT NOT NULL,
+            revision INTEGER NOT NULL CHECK (revision >= 1),
+            previous_action TEXT NOT NULL
+                CHECK (previous_action IN ('REPLACE', 'DELETE')),
+            previous_text TEXT,
+            action TEXT NOT NULL CHECK (action IN ('REPLACE', 'DELETE')),
+            curated_text TEXT,
+            transcript_sha256 TEXT NOT NULL,
+            note TEXT NOT NULL,
+            revised_at REAL NOT NULL,
+            PRIMARY KEY (drive_id, segment_id, candidate_hash, revision)
+        )"""
         )
     except Exception:
         db.rollback()
@@ -727,6 +744,152 @@ def curate_quality_review(
     return True
 
 
+def revise_quality_review_curation(
+    db: sqlite3.Connection,
+    drive_id: str,
+    segment_id: str,
+    fingerprint: str,
+    action: str,
+    *,
+    transcript_sha256: str,
+    note: str,
+    confirmed_text: str | None = None,
+    now: float | None = None,
+) -> bool:
+    """Supersede one curation while retaining an explicit audit event."""
+    if action not in CURATION_ACTIONS:
+        raise ValueError("Kuratierungsrevision muss REPLACE oder DELETE sein")
+    if action == "REPLACE" and (
+        not isinstance(confirmed_text, str) or not confirmed_text.strip()
+    ):
+        raise ValueError("REPLACE benötigt einen bestätigten Ersatztext")
+    if action == "DELETE" and confirmed_text is not None:
+        raise ValueError("DELETE darf keinen Ersatztext tragen")
+    if not isinstance(note, str) or not note.strip():
+        raise ValueError("Kuratierungsrevision benötigt eine Begründung")
+
+    current_hash = _validate_transcript_sha256(transcript_sha256)
+    row = db.execute(
+        """SELECT * FROM quality_reviews
+           WHERE drive_id=? AND segment_id=? AND candidate_hash=? AND is_current=1""",
+        (drive_id, segment_id, fingerprint),
+    ).fetchone()
+    if row is None:
+        raise ValueError("Aktueller QA-Kandidat mit diesem Fingerabdruck fehlt")
+    if row["status"] != "CONFIRMED":
+        raise ValueError("Nur bestätigte QA-Entscheidungen können revidiert werden")
+    if (
+        row["candidate_transcript_sha256"] != current_hash
+        or row["transcript_sha256"] != current_hash
+    ):
+        raise ValueError(
+            "Transkriptversion stimmt nicht mit Kandidat und Entscheidung überein"
+        )
+
+    try:
+        issue_values = json.loads(row["issue_types_json"])
+    except (TypeError, json.JSONDecodeError) as exc:
+        raise ValueError("QA-Entscheidung enthält ungültige Fehlerarten") from exc
+    if (
+        not isinstance(issue_values, list)
+        or not issue_values
+        or not all(
+            isinstance(issue, str) and issue.strip() for issue in issue_values
+        )
+    ):
+        raise ValueError("QA-Entscheidung enthält ungültige Fehlerarten")
+    issues = set(issue_values)
+    unknown = issues - ISSUE_TYPES
+    if unknown:
+        raise ValueError(
+            "QA-Entscheidung enthält unbekannte Fehlerarten: "
+            + ", ".join(sorted(unknown))
+        )
+    if not issues & TEXT_ISSUES:
+        raise ValueError("Reiner Grenzfehler benötigt keine Textkuratierung")
+    if action == "DELETE" and "HALLUCINATION" not in issues:
+        raise ValueError("DELETE erfordert die Fehlerart HALLUCINATION")
+
+    previous_action = row["curation_action"]
+    previous_text = row["curated_text"]
+    previous_at = row["curated_at"]
+    if previous_action is None:
+        raise ValueError("QA-Entscheidung besitzt noch keine Kuratierung")
+    if previous_action == action and previous_text == confirmed_text:
+        return False
+
+    moment = time.time() if now is None else now
+    with db:
+        cursor = db.execute(
+            """UPDATE quality_reviews
+               SET curation_action=?, curated_text=?, curated_at=?
+               WHERE drive_id=? AND segment_id=? AND candidate_hash=?
+                 AND is_current=1 AND status='CONFIRMED'
+                 AND curation_action=? AND curated_text IS ? AND curated_at IS ?
+                 AND candidate_transcript_sha256=? AND transcript_sha256=?""",
+            (
+                action,
+                confirmed_text,
+                moment,
+                drive_id,
+                segment_id,
+                fingerprint,
+                previous_action,
+                previous_text,
+                previous_at,
+                current_hash,
+                current_hash,
+            ),
+        )
+        if cursor.rowcount != 1:
+            concurrent = db.execute(
+                """SELECT status, curation_action, curated_text,
+                          candidate_transcript_sha256, transcript_sha256
+                   FROM quality_reviews
+                   WHERE drive_id=? AND segment_id=? AND candidate_hash=?
+                     AND is_current=1""",
+                (drive_id, segment_id, fingerprint),
+            ).fetchone()
+            if (
+                concurrent is not None
+                and concurrent["status"] == "CONFIRMED"
+                and concurrent["curation_action"] == action
+                and concurrent["curated_text"] == confirmed_text
+                and concurrent["candidate_transcript_sha256"] == current_hash
+                and concurrent["transcript_sha256"] == current_hash
+            ):
+                return False
+            raise RuntimeError("QA-Kuratierungsrevision wurde gleichzeitig verändert")
+
+        revision = db.execute(
+            """SELECT COALESCE(MAX(revision), 0) + 1
+               FROM quality_review_curation_revisions
+               WHERE drive_id=? AND segment_id=? AND candidate_hash=?""",
+            (drive_id, segment_id, fingerprint),
+        ).fetchone()[0]
+        db.execute(
+            """INSERT INTO quality_review_curation_revisions
+               (drive_id, segment_id, candidate_hash, revision,
+                previous_action, previous_text, action, curated_text,
+                transcript_sha256, note, revised_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                drive_id,
+                segment_id,
+                fingerprint,
+                revision,
+                previous_action,
+                previous_text,
+                action,
+                confirmed_text,
+                current_hash,
+                note.strip(),
+                moment,
+            ),
+        )
+    return True
+
+
 def open_readonly_state(path: Path) -> sqlite3.Connection:
     if not path.is_file():
         raise ValueError(f"Pipeline-Datenbank fehlt: {path}")
@@ -768,10 +931,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     operation.add_argument("--dismiss", action="store_true")
     operation.add_argument("--curate-replacement", metavar="TEXT")
     operation.add_argument("--curate-delete", action="store_true")
+    operation.add_argument("--revise-replacement", metavar="TEXT")
+    operation.add_argument("--revise-delete", action="store_true")
     parser.add_argument("--issue", action="append", default=[], choices=sorted(ISSUE_TYPES))
     parser.add_argument("--note")
     parser.add_argument("--confirmed-text")
     parser.add_argument("--speaker-intent")
+    parser.add_argument("--revision-note")
     parser.add_argument("--json", action="store_true")
     return parser.parse_args(argv)
 
@@ -779,8 +945,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def _validate_operation(args: argparse.Namespace) -> None:
     deciding = args.confirm or args.dismiss
     curating = args.curate_replacement is not None or args.curate_delete
+    revising = args.revise_replacement is not None or args.revise_delete
     registering_manual = args.register_manual is not None
-    if (deciding or curating) and not all(
+    if (deciding or curating or revising) and not all(
         (args.drive_id, args.segment_id, args.candidate_hash)
     ):
         raise ValueError(
@@ -793,7 +960,15 @@ def _validate_operation(args: argparse.Namespace) -> None:
     )
     if not deciding and decision_details_supplied:
         raise ValueError("Entscheidungsdetails erfordern --confirm oder --dismiss")
-    if (args.register_segments or registering_manual) and (deciding or curating):
+    if revising and (
+        not isinstance(args.revision_note, str) or not args.revision_note.strip()
+    ):
+        raise ValueError("Kuratierungsrevision erfordert --revision-note")
+    if not revising and args.revision_note is not None:
+        raise ValueError("--revision-note erfordert eine Kuratierungsrevision")
+    if (args.register_segments or registering_manual) and (
+        deciding or curating or revising
+    ):
         raise ValueError(
             "Registrieren, Entscheiden und Kuratieren sind getrennte Schritte"
         )
@@ -809,11 +984,11 @@ def _validate_operation(args: argparse.Namespace) -> None:
                 "Manuelles Registrieren darf nicht mit Anzeigefiltern "
                 "kombiniert werden"
             )
-    if not (deciding or curating) and args.candidate_hash is not None:
+    if not (deciding or curating or revising) and args.candidate_hash is not None:
         raise ValueError(
             "--candidate-hash wird nur für eine Entscheidung oder Kuratierung verwendet"
         )
-    if (deciding or curating) and args.status is not None:
+    if (deciding or curating or revising) and args.status is not None:
         raise ValueError("--status ist ein Anzeigefilter, keine Schreiboperation")
 
 
@@ -840,7 +1015,14 @@ def main(argv: list[str] | None = None) -> int:
         _validate_operation(args)
         deciding = args.confirm or args.dismiss
         curating = args.curate_replacement is not None or args.curate_delete
-        if args.register_segments or args.register_manual or deciding or curating:
+        revising = args.revise_replacement is not None or args.revise_delete
+        if (
+            args.register_segments
+            or args.register_manual
+            or deciding
+            or curating
+            or revising
+        ):
             with open_state(args.state) as db:
                 ensure_quality_state(db)
                 if args.register_segments:
@@ -904,7 +1086,7 @@ def main(argv: list[str] | None = None) -> int:
                         speaker_intent=args.speaker_intent,
                     )
                     print("QA-Entscheidung gespeichert." if changed else "QA-Entscheidung bereits identisch vorhanden.")
-                else:
+                elif curating:
                     transcript_sha256 = transcript_sha256_for_drive(
                         db, args.drive_id
                     )
@@ -921,6 +1103,25 @@ def main(argv: list[str] | None = None) -> int:
                         "QA-Kuratierung gespeichert."
                         if changed
                         else "QA-Kuratierung bereits identisch vorhanden."
+                    )
+                else:
+                    transcript_sha256 = transcript_sha256_for_drive(
+                        db, args.drive_id
+                    )
+                    changed = revise_quality_review_curation(
+                        db,
+                        args.drive_id,
+                        args.segment_id,
+                        args.candidate_hash,
+                        "DELETE" if args.revise_delete else "REPLACE",
+                        transcript_sha256=transcript_sha256,
+                        confirmed_text=args.revise_replacement,
+                        note=args.revision_note,
+                    )
+                    print(
+                        "QA-Kuratierungsrevision gespeichert."
+                        if changed
+                        else "QA-Kuratierungsrevision bereits identisch vorhanden."
                     )
             return 0
 

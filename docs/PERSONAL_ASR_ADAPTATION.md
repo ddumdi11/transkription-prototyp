@@ -204,6 +204,15 @@ ausdrücklich als `CURATED_DELETION_AVAILABLE` kennzeichnet. Beide Varianten
 erfordern Drive-ID, Segment-ID und Kandidatenhash, sind bei identischer
 Wiederholung idempotent und lehnen Konflikte oder abweichende
 Transkriptversionen ab. Sie verändern weder Transkript noch Drive.
+
+Eine später erkannte segmentübergreifende Überlappung wird nicht durch eine
+falsche Lösch- oder Halluzinationsentscheidung kaschiert. Mit
+`--revise-replacement TEXT --revision-note BEGRÜNDUNG` lässt sich der wirksame
+Ersatz ausdrücklich neu zuschneiden. Der vorherige Stand bleibt zusammen mit
+Transkripthash, Begründung und Revisionszeitpunkt in
+`quality_review_curation_revisions` erhalten. `--revise-delete` unterliegt
+weiterhin der Voraussetzung einer bestätigten Halluzination.
+
 Schon bei der Kandidatenregistrierung wird
 der SHA-256 des Quelltranskripts gebunden. Eine Entscheidung wird nur
 angenommen, solange die gegenwärtige Datei noch genau dieser Version entspricht,
