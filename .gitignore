@@ -23,6 +23,10 @@ output/
 staging/
 :memory:.ses
 
+# Privates Projektgedächtnis. Das Repo ist öffentlich; die bestätigten
+# lokalen Checkpoints und Arbeitsstände dürfen nicht versehentlich hinein.
+.project-memory/
+
 # Eval & private Mess-Daten (keine committeten Tests hier; nur Clips,
 # Referenztexte und generierte Gegenüberstellungen).
 eval/clips/
